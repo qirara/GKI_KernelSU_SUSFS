@@ -1645,7 +1645,11 @@ jobs:
             fi
             sed -i "/stable_scmversion_cmd/s/-maybe-dirty//g" ./build/kernel/kleaf/impl/stamp.bzl
             # 记录源码自身的 KMI 代号，刷机前可与手机 uname -r 中的 androidXX-N 对照
-            echo "kmi_source=$(grep -hE '^(BRANCH|KMI_GENERATION)=' ./common/build.config.constants ./common/build.config.common 2>/dev/null | tr '\n' ' ')" >> "$BUILD_INFO"
+            KMI_SOURCE_INFO=$(grep -hE '^(BRANCH|KMI_GENERATION)=' ./common/build.config.constants ./common/build.config.common 2>/dev/null | tr '\n' ' ')
+            echo "kmi_source=${KMI_SOURCE_INFO}" >> "$BUILD_INFO"
+            # 例如 android16-6.12-lts 已是 KMI_GENERATION=7，而 2026-03~2026-09 月度分支仍是 6；
+            # 代号与手机 uname -r 里的 androidXX-N 不一致时，原厂 vendor 模块无法加载，刷入后无法开机
+            echo "::notice title=KMI 代号::本次源码 ${KMI_SOURCE_INFO}；刷机前请确认与手机 uname -r 中 androidXX-N 的 N 一致，不一致不要刷"
           fi
 
           VERSION_INPUT=$(printf '%s' "$VERSION_RAW" | tr -d '[:space:]')
