@@ -110,6 +110,11 @@ on:
         required: false
         type: string
         default: ""
+      # 原厂内核对应的 kernel/common 提交（uname -r 中 -g 后的哈希）；填写后构建结束时核对符号 CRC
+      kmi_baseline_ref:
+        required: false
+        type: string
+        default: ""
 
 jobs:
   build-kernel:
@@ -1883,6 +1888,43 @@ jobs:
       #     ./patch
       #     rm -rf Image
       #     mv oImage Image
+
+      # 原厂 vendor 模块按原厂内核的符号 CRC 编译，CRC 不同的符号会让模块拒绝加载、第一阶段 init 崩溃重启。
+      # 填写原厂内核提交后，构建完成时拿本次导出的 CRC 与原厂 abi.stg 逐个核对。
+      - name: 核对原厂内核符号 CRC
+        if: inputs.kmi_baseline_ref != '' && inputs.android_version != 'android12' && inputs.android_version != 'android13'
+        continue-on-error: true
+        env:
+          BASELINE_REF: ${{ inputs.kmi_baseline_ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$BASELINE_REF" =~ ^[0-9a-f]{12,40}$ ]]; then
+            echo "::error title=原厂内核提交无效::kmi_baseline_ref=$BASELINE_REF，应为 uname -r 中 -g 后面的 12 位哈希"
+            exit 1
+          fi
+          GITILES=https://android.googlesource.com/kernel/common
+          FULL_SHA=$(curl -fsSL --retry 3 "$GITILES/+/$BASELINE_REF?format=JSON" | tail -n +2 \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])')
+          echo "原厂内核提交: $FULL_SHA"
+
+          BASE_DIR=$(mktemp -d)
+          git -C "$BASE_DIR" init -q
+          git -C "$BASE_DIR" remote add origin "$GITILES"
+          git -C "$BASE_DIR" config remote.origin.promisor true
+          git -C "$BASE_DIR" config remote.origin.partialclonefilter blob:none
+          git -C "$BASE_DIR" fetch -q --depth 1 --filter=blob:none origin "$FULL_SHA"
+          STG="$BASE_DIR/abi.stg"
+          for candidate in gki/aarch64/abi.stg android/abi_gki_aarch64.stg; do
+            if git -C "$BASE_DIR" show "$FULL_SHA:$candidate" > "$STG" 2>/dev/null; then break; fi
+          done
+          [ -s "$STG" ] || { echo "::error title=KMI 核对失败::原厂提交中找不到 abi.stg"; exit 1; }
+
+          SYMVERS=$(find "$KERNEL_ROOT/bazel-bin/common/kernel_aarch64" "$KERNEL_ROOT/out" -maxdepth 4 -name vmlinux.symvers 2>/dev/null | head -n1 || true)
+          [ -n "$SYMVERS" ] || { echo "::error title=KMI 核对失败::找不到 vmlinux.symvers"; exit 1; }
+          echo "本次符号表: $SYMVERS"
+
+          python3 "$GITHUB_WORKSPACE/scripts/kmi_crc_check.py" "$SYMVERS" "$STG" | tee kmi-check.txt
+          echo "kmi_baseline=$FULL_SHA $(grep -m1 '^kmi_crc_mismatch=' kmi-check.txt)" >> "$BUILD_INFO"
 
       - name: 准备 Boot 镜像
         run: |

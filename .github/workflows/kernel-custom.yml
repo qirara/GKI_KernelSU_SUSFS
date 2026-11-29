@@ -136,6 +136,11 @@ on:
         required: false
         type: string
         default: ""
+      kmi_baseline_ref:
+        description: "原厂内核提交（uname -r 中 -g 后的 12 位哈希；填写后核对符号 CRC，不一致会在构建页面警告）"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   resolve-version:
@@ -241,6 +246,7 @@ jobs:
       artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
       boot_partition_size: ${{ inputs.boot_partition_size || '' }}
       boot_os_patch_level: ${{ inputs.boot_os_patch_level || '' }}
+      kmi_baseline_ref: ${{ inputs.kmi_baseline_ref || '' }}
 
   # 纯 GKI（禁用KSU）构建不需要管理器 APK 和 SUSFS 模块，跳过以节省时间
   get-ksu-manager:
