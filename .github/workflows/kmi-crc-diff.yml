@@ -1,6 +1,6 @@
 name: KMI 符号 CRC 对比
 
-# 对比 GKI 源码中 android/abi_gki_aarch64.stg 记录的导出符号 CRC。
+# 对比 GKI 源码中 ABI 定义（gki/aarch64/abi.stg，旧分支为 android/abi_gki_aarch64.stg）记录的导出符号 CRC。
 # 原厂 vendor 模块按原厂内核的 CRC 编译，目标分支只要有一个它用到的符号 CRC 变了，
 # 模块就会报 "disagrees about version of symbol" 并拒绝加载，第一阶段 init 随即崩溃重启。
 # 刷机前可以用它确认目标分支相对原厂内核改了哪些符号。
@@ -76,7 +76,17 @@ jobs:
             echo "$ref -> $sha"
             git fetch -q --depth 1 --filter=blob:none origin "$sha"
             label=$(echo "$ref" | tr '/' '_')
-            git show "$sha:android/abi_gki_aarch64.stg" > "../stg/$label.stg"
+            stg_path=""
+            for candidate in gki/aarch64/abi.stg android/abi_gki_aarch64.stg; do
+              if git cat-file -e "$sha:$candidate" 2>/dev/null; then stg_path=$candidate; break; fi
+            done
+            if [ -z "$stg_path" ]; then
+              echo "::error::$ref 中找不到 ABI 定义文件"
+              git ls-tree --name-only "$sha" gki/aarch64/ android/ | head -50 || true
+              exit 1
+            fi
+            echo "ABI 定义: $stg_path"
+            git show "$sha:$stg_path" > "../stg/$label.stg"
             git show -s --format='%H %cs %s' "$sha"
             grep -hE '^(BRANCH|KMI_GENERATION)=' <(git show "$sha:build.config.constants" 2>/dev/null) || true
             echo "$label $sha" >> ../refs.txt
