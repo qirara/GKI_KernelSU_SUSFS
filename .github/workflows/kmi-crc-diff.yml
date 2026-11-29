@@ -160,3 +160,27 @@ jobs:
               git grep -n -A8 "DECLARE_\(RESTRICTED_\)\?HOOK($h," "$rev" -- include/trace/hooks || echo "  未找到 $h"
             done
           done
+
+      - name: 分析最后一个目标的 CRC 计算方式与 tegra 依赖
+        run: |
+          set -euo pipefail
+          last_ref=${TARGET_REFS##* }
+          base=$(head -n1 refs.txt | cut -d' ' -f2)
+          git clone -q --depth 1 -b "$last_ref" https://android.googlesource.com/kernel/common full
+          cd full
+          echo "=== CRC 生成工具"
+          ls -d scripts/gendwarfksyms 2>/dev/null || echo "无 scripts/gendwarfksyms"
+          grep -nE 'GENDWARFKSYMS|GENKSYMS|MODVERSIONS|CONFIG_RUST=' arch/arm64/configs/gki_defconfig || true
+          grep -nE 'config (GENDWARFKSYMS|GENKSYMS)' -A6 kernel/module/Kconfig || true
+          echo "=== android_kabi.h 中的 CRC 相关宏"
+          grep -nE '__GENKSYMS__|__kabi_|KABI_RULE|gendwarfksyms' include/linux/android_kabi.h | head -30 || true
+          echo "=== 引用 soc/tegra/mc.h 的文件"
+          git grep -l 'soc/tegra/mc.h' || true
+          echo "=== vendor hook 调用点"
+          for h in $HOOKS; do git grep -n "trace_${h}(" || true; done
+          echo "=== 与原厂相比改动的 tegra 相关文件"
+          git remote set-url origin https://android.googlesource.com/kernel/common
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch -q --depth 1 --filter=blob:none origin "$base"
+          git diff --stat "$base" HEAD -- drivers/memory/tegra include/soc/tegra include/dt-bindings/memory drivers/iommu/arm/arm-smmu drivers/iommu/tegra-smmu.c include/linux/tegra-icc.h || true
