@@ -110,6 +110,17 @@ AnyKernel3 刷机包里带有 busybox、magiskboot、magiskpolicy 等预编译�
 
 每次构建都会生成 `build-info.txt`，记录 GKI 源码、KernelSU、SUSFS、AnyKernel3 及各补丁仓库实际使用的提交，以及产物的 sha256（`上传全部` 模式另附 `SHA256SUMS.txt`）。刷机前可以用它核对下载的文件是否完整、来源是否符合预期。
 
+### fastboot 直刷 boot.img 的分区大小
+
+`上传全部` 模式产出的 `boot.img` / `boot-gz.img` / `boot-lz4.img` 带有 AVB 尾部。bootloader 从 boot 分区的最后 64 字节读取这个尾部，所以镜像大小必须等于手机的 boot 分区大小。默认按 64 MiB 生成（Google GKI 镜像的大小），boot 分区更大的手机用 `fastboot flash boot` 刷入后会直接停在 fastboot。
+
+这类手机有两种做法：
+
+- 刷 AnyKernel3 包。它在手机上解包当前的 boot，只替换内核，分区大小和头部信息都保留原厂的。
+- 在「Android 内核构建-自定义」里填写 `boot 分区大小`（原厂 boot.img 的文件大小，单位字节）和 `boot.img 头部安全补丁级别`（原厂 boot.img 的值），重新构建后再用 fastboot 刷。
+
+这两项只对 Android 13 及以上的 boot*.img 生效，不影响 AnyKernel3 包。
+
 ---
 
 ## 🧪 伪装 `/proc/config.gz`（Stock Config）

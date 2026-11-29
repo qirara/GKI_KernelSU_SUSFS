@@ -126,6 +126,16 @@ on:
         required: false
         type: boolean
         default: false
+      boot_partition_size:
+        description: "boot 分区大小，字节数（填原厂 boot.img 的文件大小；留空=64 MiB，只影响 fastboot 用的 boot*.img）"
+        required: false
+        type: string
+        default: ""
+      boot_os_patch_level:
+        description: "boot.img 头部安全补丁级别（YYYY-MM-DD，填原厂 boot.img 的值；留空=不写）"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   resolve-version:
@@ -229,6 +239,8 @@ jobs:
       droidspaces: ${{ inputs.droidspaces || 'off' }}
       droidspaces_ntsync: ${{ inputs.droidspaces_ntsync || false }}
       artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
+      boot_partition_size: ${{ inputs.boot_partition_size || '' }}
+      boot_os_patch_level: ${{ inputs.boot_os_patch_level || '' }}
 
   # 纯 GKI（禁用KSU）构建不需要管理器 APK 和 SUSFS 模块，跳过以节省时间
   get-ksu-manager:

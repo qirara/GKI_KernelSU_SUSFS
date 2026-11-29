@@ -98,6 +98,18 @@ on:
         required: false
         type: boolean
         default: false
+      # fastboot 直刷的 boot.img 会把 AVB 尾部写在「分区大小」的末尾。
+      # 留空沿用 64 MiB（Google GKI 镜像的大小）；手机 boot 分区更大时必须填真实大小，
+      # 否则 bootloader 在分区末尾找不到 AVB 尾部，开机直接回到 fastboot。
+      boot_partition_size:
+        required: false
+        type: string
+        default: ""
+      # 写入 boot.img 头部的安全补丁级别（YYYY-MM-DD），应与原厂 boot.img 一致；留空不写
+      boot_os_patch_level:
+        required: false
+        type: string
+        default: ""
 
 jobs:
   build-kernel:
@@ -1935,20 +1947,55 @@ jobs:
       - name: 构建 Boot 镜像 (Android 13+)
         if: inputs.android_version == 'android13' || inputs.android_version == 'android14' || inputs.android_version == 'android15' || inputs.android_version == 'android16'
         working-directory: bootimgs
+        env:
+          BOOT_PARTITION_SIZE: ${{ inputs.boot_partition_size }}
+          BOOT_OS_PATCH_LEVEL: ${{ inputs.boot_os_patch_level }}
+          ANDROID_VERSION: ${{ inputs.android_version }}
+          OUT_PREFIX: ${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}
         run: |
           gzip -n -k -f -9 ./Image > ./Image.gz
 
-          $MKBOOTIMG --header_version 4 --kernel Image --output boot.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}-boot.img
+          # AVB 尾部位于分区最后 64 字节，bootloader 从分区末尾读取它。
+          # 镜像大小必须等于手机 boot 分区大小，否则 fastboot 刷入后分区末尾仍是旧镜像的尾部，
+          # 校验元数据失败，即使已解锁也会直接停在 fastboot。
+          PART_SIZE="${BOOT_PARTITION_SIZE// /}"
+          if [ -z "$PART_SIZE" ]; then
+            PART_SIZE=$((64 * 1024 * 1024))
+            echo "::notice title=boot.img 分区大小::未指定 boot 分区大小，boot*.img 按 64 MiB 生成，只适合 boot 分区正好 64 MiB 的手机。其他手机请刷 AnyKernel3 包，或在构建时填写原厂 boot.img 的字节数"
+          elif ! [[ "$PART_SIZE" =~ ^[0-9]+$ ]] || [ $((PART_SIZE % 4096)) -ne 0 ] || [ "$PART_SIZE" -lt $((32 * 1024 * 1024)) ]; then
+            echo "::error title=boot 分区大小无效::boot_partition_size=$BOOT_PARTITION_SIZE，应为原厂 boot.img 的字节数（纯数字、4096 的整数倍、不小于 32 MiB）"
+            exit 1
+          fi
 
-          $MKBOOTIMG --header_version 4 --kernel Image.gz --output boot-gz.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-gz.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-gz.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}-boot-gz.img
+          HDR_ARGS=()
+          AVB_PROPS=()
+          if [ -n "$BOOT_OS_PATCH_LEVEL" ]; then
+            if ! [[ "$BOOT_OS_PATCH_LEVEL" =~ ^[0-9]{4}-[0-9]{2}(-[0-9]{2})?$ ]]; then
+              echo "::error title=补丁级别格式无效::boot_os_patch_level=$BOOT_OS_PATCH_LEVEL，应为 YYYY-MM-DD"
+              exit 1
+            fi
+            OS_MAJOR="${ANDROID_VERSION#android}"
+            HDR_ARGS=(--os_version "${OS_MAJOR}.0.0" --os_patch_level "$BOOT_OS_PATCH_LEVEL")
+            AVB_PROPS=(--prop "com.android.build.boot.os_version:${OS_MAJOR}" --prop "com.android.build.boot.security_patch:${BOOT_OS_PATCH_LEVEL}")
+          fi
+          echo "boot_img=partition_size=${PART_SIZE} os_version=${OS_MAJOR:-未写入}${OS_MAJOR:+.0.0} os_patch_level=${BOOT_OS_PATCH_LEVEL:-未写入}" | tee -a "$BUILD_INFO"
 
-          $MKBOOTIMG --header_version 4 --kernel Image.lz4 --output boot-lz4.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-lz4.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-lz4.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}-boot-lz4.img
+          make_boot() {
+            local kernel=$1 out=$2
+            $MKBOOTIMG --header_version 4 --kernel "$kernel" "${HDR_ARGS[@]}" --output "$out"
+            $AVBTOOL add_hash_footer --partition_name boot --partition_size "$PART_SIZE" --image "$out" \
+              --algorithm SHA256_RSA2048 --key "$BOOT_SIGN_KEY_PATH" "${AVB_PROPS[@]}"
+            if [ "$(stat -c %s "$out")" -ne "$PART_SIZE" ]; then
+              echo "::error title=boot.img 大小异常::$out 实际 $(stat -c %s "$out") 字节，预期 $PART_SIZE 字节"
+              exit 1
+            fi
+            cp "$out" "../${OUT_PREFIX}-${out}"
+          }
+
+          make_boot Image boot.img
+          make_boot Image.gz boot-gz.img
+          make_boot Image.lz4 boot-lz4.img
+          $AVBTOOL info_image --image boot.img
 
       - name: 生成构建信息与校验和
         run: |
