@@ -25,6 +25,35 @@ STOCK_CRCS = {
 MARKER = "KMI_COMPAT_TEGRA_MC"
 
 
+def patch_gotos(body):
+    """在 check_version() 每个 "goto bad_version;" 之前放行原厂 CRC。
+
+    android16-6.12 的 check_version() 有两处跳转：扩展 modversions 循环里比较
+    *version_ext.crc，普通 __versions 循环里比较 versions[i].crc。
+    根据跳转前最近一次出现的 CRC 表达式决定传哪个值，认不出来就返回 None。
+    """
+    exprs = ("*version_ext.crc", "versions[i].crc")
+    patched = []
+    out = []
+    last = 0
+    for m in re.finditer(r"^(\t+)goto bad_version;\n", body, re.M):
+        before = body[last:m.start()]
+        hits = [(before.rfind(e), e) for e in exprs if e in before]
+        if not hits:
+            return None, patched
+        expr = max(hits)[1]
+        indent = m.group(1)
+        out.append(before)
+        out.append(f"{indent}if (kmi_compat_crc_ok(symname, {expr}))\n{indent}\treturn 1;\n")
+        out.append(m.group(0))
+        patched.append(expr)
+        last = m.end()
+    if not patched:
+        return None, patched
+    out.append(body[last:])
+    return "".join(out), patched
+
+
 def main():
     root = pathlib.Path(sys.argv[1])
     allow_out = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
@@ -43,15 +72,10 @@ def main():
             return 1
         body_end = src.find("\n}\n", func.end())
         body = src[func.end():body_end]
-        old = "\t\tgoto bad_version;\n"
-        if body.count(old) != 1 or "versions[i].crc" not in body:
+        new_body, patched = patch_gotos(body)
+        if new_body is None or "versions[i].crc" not in patched:
             print("::error title=tegra 兼容补丁失败::check_version() 结构与预期不同，请人工检查")
             return 1
-        new_body = body.replace(
-            old,
-            "\t\tif (kmi_compat_crc_ok(symname, versions[i].crc))\n"
-            "\t\t\treturn 1;\n" + old,
-        )
         table = "\n".join(
             f'\t{{ "{name}", 0x{crc:08x} }},' for name, crc in STOCK_CRCS.items()
         )
@@ -88,7 +112,7 @@ static bool kmi_compat_crc_ok(const char *symname, unsigned long crc)
         if "#include <linux/kernel.h>" not in src:
             src = src.replace("#include <linux/module.h>", "#include <linux/kernel.h>\n#include <linux/module.h>", 1)
         version_c.write_text(src)
-        print("已在模块加载器中为 tegra MC 符号接受原厂 CRC：" + ", ".join(STOCK_CRCS))
+        print(f"已在模块加载器中为 tegra MC 符号接受原厂 CRC（{len(patched)} 处校验：{', '.join(patched)}）：" + ", ".join(STOCK_CRCS))
     else:
         print("tegra MC 兼容补丁已存在，跳过")
 
