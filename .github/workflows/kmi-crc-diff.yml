@@ -44,7 +44,9 @@ jobs:
       BASE_REF: ${{ inputs.base_ref || '0d80ee00f747' }}
       TARGET_REFS: ${{ inputs.target_refs || 'android16-6.12-2026-03 android16-6.12-2026-06 android16-6.12-2026-09' }}
       WATCH: ${{ inputs.watch_symbols || 'devm_tegra_memory_controller_get tegra_mc_probe_device' }}
-      DIFF_PATHS: ${{ inputs.diff_paths || 'include/soc/tegra/mc.h include/linux/interconnect-provider.h include/linux/reset-controller.h' }}
+      DIFF_PATHS: ${{ inputs.diff_paths || 'include/soc/tegra/mc.h' }}
+      # 打印这些 vendor hook 在原厂与最后一个目标之间的声明变化
+      HOOKS: android_vh_handle_data_error android_vh_handle_metadata_error
     steps:
       - name: 获取各版本的 ABI 定义
         run: |
@@ -143,4 +145,18 @@ jobs:
           for p in $DIFF_PATHS; do
             echo "=== $p"
             git diff "$base" "$last" -- "$p" || true
+          done
+
+      - name: 打印 vendor hook 声明变化
+        working-directory: kc
+        run: |
+          set -euo pipefail
+          [ -n "$HOOKS" ] || exit 0
+          base=$(head -n1 ../refs.txt | cut -d' ' -f2)
+          last=$(tail -n1 ../refs.txt | cut -d' ' -f2)
+          for rev in "$base" "$last"; do
+            echo "##### ${rev:0:12}"
+            for h in $HOOKS; do
+              git grep -n -A8 "DECLARE_\(RESTRICTED_\)\?HOOK($h," "$rev" -- include/trace/hooks || echo "  未找到 $h"
+            done
           done
