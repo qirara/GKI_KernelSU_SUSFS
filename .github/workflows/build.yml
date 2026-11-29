@@ -98,6 +98,23 @@ on:
         required: false
         type: boolean
         default: false
+      # fastboot 直刷的 boot.img 会把 AVB 尾部写在「分区大小」的末尾。
+      # 留空沿用 64 MiB（Google GKI 镜像的大小）；手机 boot 分区更大时必须填真实大小，
+      # 否则 bootloader 在分区末尾找不到 AVB 尾部，开机直接回到 fastboot。
+      boot_partition_size:
+        required: false
+        type: string
+        default: ""
+      # 写入 boot.img 头部的安全补丁级别（YYYY-MM-DD），应与原厂 boot.img 一致；留空不写
+      boot_os_patch_level:
+        required: false
+        type: string
+        default: ""
+      # 原厂内核对应的 kernel/common 提交（uname -r 中 -g 后的哈希）；填写后构建结束时核对符号 CRC
+      kmi_baseline_ref:
+        required: false
+        type: string
+        default: ""
 
 jobs:
   build-kernel:
@@ -537,6 +554,17 @@ jobs:
             "${{ inputs.kernel_version }}" \
             "$ACTUAL_SUBLEVEL" \
             "$GITHUB_WORKSPACE/security_patch"
+
+      # 2026-06 起 tegra MC 结构体改动导致 3 个符号 CRC 变化，原厂 arm_smmu.ko 会拒绝加载、手机反复重启。
+      # 只对这 3 个符号接受原厂 CRC（脚本会自动判断源码是否需要）
+      - name: 让原厂 arm_smmu.ko 兼容新版 tegra MC 符号
+        if: inputs.kernel_version == '6.12'
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          python3 "$GITHUB_WORKSPACE/kmi_compat/tegra_mc_crc_compat.py" . "$GITHUB_WORKSPACE/kmi-compat-allow.txt"
+          if [ -s "$GITHUB_WORKSPACE/kmi-compat-allow.txt" ]; then
+            echo "kmi_compat=tegra_mc($(paste -sd, "$GITHUB_WORKSPACE/kmi-compat-allow.txt"))" >> "$BUILD_INFO"
+          fi
 
       - name: 修复 glibc 2.38 兼容性
         working-directory: ${{ env.KERNEL_ROOT }}/common
@@ -1628,7 +1656,28 @@ jobs:
             sed -i '/^[[:space:]]*"protected_exports_list"[[:space:]]*:[[:space:]]*"android\/abi_gki_protected_exports_aarch64",$/d' ./common/BUILD.bazel
             sed -i '/kmi_symbol_list_strict_mode/d' ./common/BUILD.bazel
             rm -rf ./common/android/abi_gki_protected_exports_*
+            # 6.12 起 GKI 还带有“受保护模块名单”：自编内核的签名密钥与 Google 不同，
+            # 原厂 system_dlkm / vendor_boot 里的 GKI 模块（cfg80211、蓝牙等）会被当成未签名模块拒绝加载，
+            # 轻则 WiFi/蓝牙消失，重则第一阶段 init 加载模块失败直接重启进 fastboot。去掉名单即可放行。
+            # kernel_build 的属性形如 protected_module_names_list = ":gki_aarch64_protected_module_names",
+            # （注意不要误伤 modules.bzl 导入的 get_gki_protected_modules_list 函数名）
+            if grep -n 'protected_module_names_list' ./common/BUILD.bazel; then
+              sed -i -E '/^[[:space:]]*"?protected_module_names_list"?[[:space:]]*[:=]/d' ./common/BUILD.bazel
+              if grep -n 'protected_module_names_list' ./common/BUILD.bazel; then
+                echo "::error title=受保护模块名单未移除::common/BUILD.bazel 中仍引用 protected_module_names_list，请检查上面的行"
+                exit 1
+              fi
+              echo "已移除 GKI 受保护模块名单"
+            else
+              echo "未发现 GKI 受保护模块名单，跳过"
+            fi
             sed -i "/stable_scmversion_cmd/s/-maybe-dirty//g" ./build/kernel/kleaf/impl/stamp.bzl
+            # 记录源码自身的 KMI 代号，刷机前可与手机 uname -r 中的 androidXX-N 对照
+            KMI_SOURCE_INFO=$(grep -hE '^(BRANCH|KMI_GENERATION)=' ./common/build.config.constants ./common/build.config.common 2>/dev/null | tr '\n' ' ')
+            echo "kmi_source=${KMI_SOURCE_INFO}" >> "$BUILD_INFO"
+            # 例如 android16-6.12-lts 已是 KMI_GENERATION=7，而 2026-03~2026-09 月度分支仍是 6；
+            # 代号与手机 uname -r 里的 androidXX-N 不一致时，原厂 vendor 模块无法加载，刷入后无法开机
+            echo "::notice title=KMI 代号::本次源码 ${KMI_SOURCE_INFO}；刷机前请确认与手机 uname -r 中 androidXX-N 的 N 一致，不一致不要刷"
           fi
 
           VERSION_INPUT=$(printf '%s' "$VERSION_RAW" | tr -d '[:space:]')
@@ -1645,13 +1694,25 @@ jobs:
           elif [ ! -f "build/build.sh" ]; then
             cd ./common
             BID="ab$((RANDOM % 90000000 + 10000000))"
-            GHASH=$(git rev-parse --verify HEAD | cut -c1-13)
-            case "${{ inputs.android_version }}-${{ inputs.kernel_version }}" in
-              "android14-6.1")  KMI_TAG="android14-11" ;;
-              "android15-6.6")  KMI_TAG="android15-8" ;;
-              "android16-6.12") KMI_TAG="android16-5" ;;
-              *) KMI_TAG="${{ inputs.android_version }}" ;;
-            esac
+            # 官方 GKI 的 release 串用 12 位提交哈希，如 6.12.69-android16-6-g0d80ee00f747-ab15461283-4k
+            GHASH=$(git rev-parse --verify HEAD | cut -c1-12)
+            # KMI 代号以源码自带的 BRANCH / KMI_GENERATION 为准（android16-6.12 后期分支已是 android16-6），
+            # 读不到时才退回旧的固定值
+            SRC_BRANCH=$(grep -hE '^BRANCH=' build.config.constants build.config.common 2>/dev/null | head -n1 | cut -d= -f2 || true)
+            SRC_KMI_GEN=$(grep -hE '^KMI_GENERATION=' build.config.constants build.config.common 2>/dev/null | head -n1 | cut -d= -f2 || true)
+            echo "源码 BRANCH=${SRC_BRANCH:-未知} KMI_GENERATION=${SRC_KMI_GEN:-未知}"
+            if [[ "$SRC_BRANCH" =~ ^android[0-9]+-[0-9]+\.[0-9]+$ ]] && [[ "$SRC_KMI_GEN" =~ ^[0-9]+$ ]]; then
+              KMI_TAG="${SRC_BRANCH%-*}-${SRC_KMI_GEN}"
+            else
+              case "${{ inputs.android_version }}-${{ inputs.kernel_version }}" in
+                "android14-6.1")  KMI_TAG="android14-11" ;;
+                "android15-6.6")  KMI_TAG="android15-8" ;;
+                "android16-6.12") KMI_TAG="android16-5" ;;
+                *) KMI_TAG="${{ inputs.android_version }}" ;;
+              esac
+              echo "::warning::未能从源码读取 KMI 代号，使用默认值 ${KMI_TAG}"
+            fi
+            echo "KMI 代号: ${KMI_TAG}"
 
             if [ "${{ inputs.kernel_version }}" = "6.1" ]; then
               KMI_LOCAL="-${KMI_TAG}-g${GHASH}-${BID}-4k"
@@ -1839,6 +1900,45 @@ jobs:
       #     rm -rf Image
       #     mv oImage Image
 
+      # 原厂 vendor 模块按原厂内核的符号 CRC 编译，CRC 不同的符号会让模块拒绝加载、第一阶段 init 崩溃重启。
+      # 填写原厂内核提交后，构建完成时拿本次导出的 CRC 与原厂 abi.stg 逐个核对。
+      - name: 核对原厂内核符号 CRC
+        if: inputs.kmi_baseline_ref != '' && inputs.android_version != 'android12' && inputs.android_version != 'android13'
+        continue-on-error: true
+        env:
+          BASELINE_REF: ${{ inputs.kmi_baseline_ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$BASELINE_REF" =~ ^[0-9a-f]{12,40}$ ]]; then
+            echo "::error title=原厂内核提交无效::kmi_baseline_ref=$BASELINE_REF，应为 uname -r 中 -g 后面的 12 位哈希"
+            exit 1
+          fi
+          GITILES=https://android.googlesource.com/kernel/common
+          FULL_SHA=$(curl -fsSL --retry 3 "$GITILES/+/$BASELINE_REF?format=JSON" | tail -n +2 \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])')
+          echo "原厂内核提交: $FULL_SHA"
+
+          BASE_DIR=$(mktemp -d)
+          git -C "$BASE_DIR" init -q
+          git -C "$BASE_DIR" remote add origin "$GITILES"
+          git -C "$BASE_DIR" config remote.origin.promisor true
+          git -C "$BASE_DIR" config remote.origin.partialclonefilter blob:none
+          git -C "$BASE_DIR" fetch -q --depth 1 --filter=blob:none origin "$FULL_SHA"
+          STG="$BASE_DIR/abi.stg"
+          for candidate in gki/aarch64/abi.stg android/abi_gki_aarch64.stg; do
+            if git -C "$BASE_DIR" show "$FULL_SHA:$candidate" > "$STG" 2>/dev/null; then break; fi
+          done
+          [ -s "$STG" ] || { echo "::error title=KMI 核对失败::原厂提交中找不到 abi.stg"; exit 1; }
+
+          SYMVERS=$(find "$KERNEL_ROOT/bazel-bin/common/kernel_aarch64" "$KERNEL_ROOT/out" -maxdepth 4 -name vmlinux.symvers 2>/dev/null | head -n1 || true)
+          [ -n "$SYMVERS" ] || { echo "::error title=KMI 核对失败::找不到 vmlinux.symvers"; exit 1; }
+          echo "本次符号表: $SYMVERS"
+
+          # 已由 kmi_compat 在模块加载器中兼容的符号不算不一致
+          ALLOW=$(cat "$GITHUB_WORKSPACE/kmi-compat-allow.txt" 2>/dev/null || true)
+          python3 "$GITHUB_WORKSPACE/scripts/kmi_crc_check.py" "$SYMVERS" "$STG" --allow $ALLOW | tee kmi-check.txt
+          echo "kmi_baseline=$FULL_SHA $(grep -m1 '^kmi_crc_mismatch=' kmi-check.txt)" >> "$BUILD_INFO"
+
       - name: 准备 Boot 镜像
         run: |
           mkdir -p bootimgs
@@ -1902,20 +2002,55 @@ jobs:
       - name: 构建 Boot 镜像 (Android 13+)
         if: inputs.android_version == 'android13' || inputs.android_version == 'android14' || inputs.android_version == 'android15' || inputs.android_version == 'android16'
         working-directory: bootimgs
+        env:
+          BOOT_PARTITION_SIZE: ${{ inputs.boot_partition_size }}
+          BOOT_OS_PATCH_LEVEL: ${{ inputs.boot_os_patch_level }}
+          ANDROID_VERSION: ${{ inputs.android_version }}
+          OUT_PREFIX: ${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}
         run: |
           gzip -n -k -f -9 ./Image > ./Image.gz
 
-          $MKBOOTIMG --header_version 4 --kernel Image --output boot.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}-boot.img
+          # AVB 尾部位于分区最后 64 字节，bootloader 从分区末尾读取它。
+          # 镜像大小必须等于手机 boot 分区大小，否则 fastboot 刷入后分区末尾仍是旧镜像的尾部，
+          # 校验元数据失败，即使已解锁也会直接停在 fastboot。
+          PART_SIZE="${BOOT_PARTITION_SIZE// /}"
+          if [ -z "$PART_SIZE" ]; then
+            PART_SIZE=$((64 * 1024 * 1024))
+            echo "::notice title=boot.img 分区大小::未指定 boot 分区大小，boot*.img 按 64 MiB 生成，只适合 boot 分区正好 64 MiB 的手机。其他手机请刷 AnyKernel3 包，或在构建时填写原厂 boot.img 的字节数"
+          elif ! [[ "$PART_SIZE" =~ ^[0-9]+$ ]] || [ $((PART_SIZE % 4096)) -ne 0 ] || [ "$PART_SIZE" -lt $((32 * 1024 * 1024)) ]; then
+            echo "::error title=boot 分区大小无效::boot_partition_size=$BOOT_PARTITION_SIZE，应为原厂 boot.img 的字节数（纯数字、4096 的整数倍、不小于 32 MiB）"
+            exit 1
+          fi
 
-          $MKBOOTIMG --header_version 4 --kernel Image.gz --output boot-gz.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-gz.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-gz.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}-boot-gz.img
+          HDR_ARGS=()
+          AVB_PROPS=()
+          if [ -n "$BOOT_OS_PATCH_LEVEL" ]; then
+            if ! [[ "$BOOT_OS_PATCH_LEVEL" =~ ^[0-9]{4}-[0-9]{2}(-[0-9]{2})?$ ]]; then
+              echo "::error title=补丁级别格式无效::boot_os_patch_level=$BOOT_OS_PATCH_LEVEL，应为 YYYY-MM-DD"
+              exit 1
+            fi
+            OS_MAJOR="${ANDROID_VERSION#android}"
+            HDR_ARGS=(--os_version "${OS_MAJOR}.0.0" --os_patch_level "$BOOT_OS_PATCH_LEVEL")
+            AVB_PROPS=(--prop "com.android.build.boot.os_version:${OS_MAJOR}" --prop "com.android.build.boot.security_patch:${BOOT_OS_PATCH_LEVEL}")
+          fi
+          echo "boot_img=partition_size=${PART_SIZE} os_version=${OS_MAJOR:-未写入}${OS_MAJOR:+.0.0} os_patch_level=${BOOT_OS_PATCH_LEVEL:-未写入}" | tee -a "$BUILD_INFO"
 
-          $MKBOOTIMG --header_version 4 --kernel Image.lz4 --output boot-lz4.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-lz4.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-lz4.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}-boot-lz4.img
+          make_boot() {
+            local kernel=$1 out=$2
+            $MKBOOTIMG --header_version 4 --kernel "$kernel" "${HDR_ARGS[@]}" --output "$out"
+            $AVBTOOL add_hash_footer --partition_name boot --partition_size "$PART_SIZE" --image "$out" \
+              --algorithm SHA256_RSA2048 --key "$BOOT_SIGN_KEY_PATH" "${AVB_PROPS[@]}"
+            if [ "$(stat -c %s "$out")" -ne "$PART_SIZE" ]; then
+              echo "::error title=boot.img 大小异常::$out 实际 $(stat -c %s "$out") 字节，预期 $PART_SIZE 字节"
+              exit 1
+            fi
+            cp "$out" "../${OUT_PREFIX}-${out}"
+          }
+
+          make_boot Image boot.img
+          make_boot Image.gz boot-gz.img
+          make_boot Image.lz4 boot-lz4.img
+          $AVBTOOL info_image --image boot.img
 
       - name: 生成构建信息与校验和
         run: |

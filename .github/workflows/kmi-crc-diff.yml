@@ -1,0 +1,186 @@
+name: KMI 符号 CRC 对比
+
+# 对比 GKI 源码中 ABI 定义（gki/aarch64/abi.stg，旧分支为 android/abi_gki_aarch64.stg）记录的导出符号 CRC。
+# 原厂 vendor 模块按原厂内核的 CRC 编译，目标分支只要有一个它用到的符号 CRC 变了，
+# 模块就会报 "disagrees about version of symbol" 并拒绝加载，第一阶段 init 随即崩溃重启。
+# 刷机前可以用它确认目标分支相对原厂内核改了哪些符号。
+
+permissions:
+  contents: read
+
+on:
+  # 修改本文件并推送时按默认参数跑一次（工作流只在非默认分支上时无法手动触发）
+  push:
+    paths:
+      - .github/workflows/kmi-crc-diff.yml
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "原厂内核对应的 kernel/common 提交（uname -r 中 -g 后面的哈希）"
+        required: true
+        type: string
+        default: "0d80ee00f747"
+      target_refs:
+        description: "要对比的分支或提交，空格分隔"
+        required: true
+        type: string
+        default: "android16-6.12-2026-03 android16-6.12-2026-06 android16-6.12-2026-09"
+      watch_symbols:
+        description: "重点关注的符号（空格分隔，可留空）"
+        required: false
+        type: string
+        default: "devm_tegra_memory_controller_get tegra_mc_probe_device"
+      diff_paths:
+        description: "额外打印这些路径在原厂与最后一个目标之间的源码差异（空格分隔，可留空）"
+        required: false
+        type: string
+        default: "include/soc/tegra/mc.h"
+
+jobs:
+  crc-diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BASE_REF: ${{ inputs.base_ref || '0d80ee00f747' }}
+      TARGET_REFS: ${{ inputs.target_refs || 'android16-6.12-2026-03 android16-6.12-2026-06 android16-6.12-2026-09' }}
+      WATCH: ${{ inputs.watch_symbols || 'devm_tegra_memory_controller_get tegra_mc_probe_device' }}
+      DIFF_PATHS: ${{ inputs.diff_paths || 'include/soc/tegra/mc.h' }}
+      # 打印这些 vendor hook 在原厂与最后一个目标之间的声明变化
+      HOOKS: android_vh_handle_data_error android_vh_handle_metadata_error
+    steps:
+      - name: 获取各版本的 ABI 定义
+        run: |
+          set -euo pipefail
+          GITILES=https://android.googlesource.com/kernel/common
+          for ref in $BASE_REF $TARGET_REFS; do
+            if ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::非法的引用名: $ref"
+              exit 1
+            fi
+          done
+
+          resolve() {
+            local ref=$1 path
+            if [[ "$ref" =~ ^[0-9a-f]{7,40}$ ]]; then path="$ref"; else path="refs/heads/$ref"; fi
+            curl -fsSL --retry 3 "$GITILES/+/$path?format=JSON" | tail -n +2 \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])'
+          }
+
+          git init -q kc
+          cd kc
+          git remote add origin "$GITILES"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          mkdir -p ../stg
+          : > ../refs.txt
+          for ref in $BASE_REF $TARGET_REFS; do
+            sha=$(resolve "$ref")
+            echo "$ref -> $sha"
+            git fetch -q --depth 1 --filter=blob:none origin "$sha"
+            label=$(echo "$ref" | tr '/' '_')
+            stg_path=""
+            for candidate in gki/aarch64/abi.stg android/abi_gki_aarch64.stg; do
+              if git cat-file -e "$sha:$candidate" 2>/dev/null; then stg_path=$candidate; break; fi
+            done
+            if [ -z "$stg_path" ]; then
+              echo "::error::$ref 中找不到 ABI 定义文件"
+              git ls-tree --name-only "$sha" gki/aarch64/ android/ | head -50 || true
+              exit 1
+            fi
+            echo "ABI 定义: $stg_path"
+            git show "$sha:$stg_path" > "../stg/$label.stg"
+            git show -s --format='%H %cs %s' "$sha"
+            grep -hE '^(BRANCH|KMI_GENERATION)=' <(git show "$sha:build.config.constants" 2>/dev/null) || true
+            echo "$label $sha" >> ../refs.txt
+          done
+          ls -l ../stg
+
+      - name: 对比符号 CRC
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          def load(path):
+              text = open(path, encoding="utf-8").read()
+              crcs = {}
+              for block in re.findall(r"elf_symbol \{(.*?)\n\}", text, re.S):
+                  name = re.search(r'\n\s*name: "([^"]+)"', block)
+                  crc = re.search(r"\n\s*crc: (0x[0-9a-f]+)", block)
+                  if name:
+                      crcs[name.group(1)] = crc.group(1) if crc else None
+              return crcs
+
+          refs = [line.split() for line in open("refs.txt")]
+          base_label = refs[0][0]
+          base = load(f"stg/{base_label}.stg")
+          print(f"原厂 {base_label}: {len(base)} 个符号")
+          watch = os.environ.get("WATCH", "").split()
+
+          for label, sha in refs[1:]:
+              cur = load(f"stg/{label}.stg")
+              changed = sorted(s for s in base if s in cur and base[s] != cur[s])
+              removed = sorted(s for s in base if s not in cur)
+              added = sorted(s for s in cur if s not in base)
+              print()
+              print(f"=== {label} ({sha[:12]}): {len(cur)} 个符号，CRC 变化 {len(changed)}，移除 {len(removed)}，新增 {len(added)}")
+              for s in changed[:400]:
+                  print(f"  CRC  {s}: {base[s]} -> {cur[s]}")
+              if len(changed) > 400:
+                  print(f"  ……另有 {len(changed) - 400} 个")
+              for s in removed[:100]:
+                  print(f"  移除 {s}")
+              for s in watch:
+                  print(f"  关注 {s}: 原厂 {base.get(s, '不存在')}，{label} {cur.get(s, '不存在')}")
+              if changed:
+                  print(f"::warning title={label} 有 {len(changed)} 个符号 CRC 与原厂不同::使用这些符号的原厂模块会拒绝加载")
+          PY
+
+      - name: 打印源码差异
+        working-directory: kc
+        run: |
+          set -euo pipefail
+          [ -n "$DIFF_PATHS" ] || exit 0
+          base=$(head -n1 ../refs.txt | cut -d' ' -f2)
+          last=$(tail -n1 ../refs.txt | cut -d' ' -f2)
+          for p in $DIFF_PATHS; do
+            echo "=== $p"
+            git diff "$base" "$last" -- "$p" || true
+          done
+
+      - name: 打印 vendor hook 声明变化
+        working-directory: kc
+        run: |
+          set -euo pipefail
+          [ -n "$HOOKS" ] || exit 0
+          base=$(head -n1 ../refs.txt | cut -d' ' -f2)
+          last=$(tail -n1 ../refs.txt | cut -d' ' -f2)
+          for rev in "$base" "$last"; do
+            echo "##### ${rev:0:12}"
+            for h in $HOOKS; do
+              git grep -n -A8 "DECLARE_\(RESTRICTED_\)\?HOOK($h," "$rev" -- include/trace/hooks || echo "  未找到 $h"
+            done
+          done
+
+      - name: 分析最后一个目标的 CRC 计算方式与 tegra 依赖
+        run: |
+          set -euo pipefail
+          last_ref=${TARGET_REFS##* }
+          base=$(head -n1 refs.txt | cut -d' ' -f2)
+          git clone -q --depth 1 -b "$last_ref" https://android.googlesource.com/kernel/common full
+          cd full
+          echo "=== CRC 生成工具"
+          ls -d scripts/gendwarfksyms 2>/dev/null || echo "无 scripts/gendwarfksyms"
+          grep -nE 'GENDWARFKSYMS|GENKSYMS|MODVERSIONS|CONFIG_RUST=' arch/arm64/configs/gki_defconfig || true
+          grep -nE 'config (GENDWARFKSYMS|GENKSYMS)' -A6 kernel/module/Kconfig || true
+          echo "=== android_kabi.h 中的 CRC 相关宏"
+          grep -nE '__GENKSYMS__|__kabi_|KABI_RULE|gendwarfksyms' include/linux/android_kabi.h | head -30 || true
+          echo "=== 引用 soc/tegra/mc.h 的文件"
+          git grep -l 'soc/tegra/mc.h' || true
+          echo "=== vendor hook 调用点"
+          for h in $HOOKS; do git grep -n "trace_${h}(" || true; done
+          echo "=== 与原厂相比改动的 tegra 相关文件"
+          git remote set-url origin https://android.googlesource.com/kernel/common
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch -q --depth 1 --filter=blob:none origin "$base"
+          git diff --stat "$base" HEAD -- drivers/memory/tegra include/soc/tegra include/dt-bindings/memory drivers/iommu/arm/arm-smmu drivers/iommu/tegra-smmu.c include/linux/tegra-icc.h || true
