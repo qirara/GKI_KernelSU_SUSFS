@@ -555,6 +555,17 @@ jobs:
             "$ACTUAL_SUBLEVEL" \
             "$GITHUB_WORKSPACE/security_patch"
 
+      # 2026-06 起 tegra MC 结构体改动导致 3 个符号 CRC 变化，原厂 arm_smmu.ko 会拒绝加载、手机反复重启。
+      # 只对这 3 个符号接受原厂 CRC（脚本会自动判断源码是否需要）
+      - name: 让原厂 arm_smmu.ko 兼容新版 tegra MC 符号
+        if: inputs.kernel_version == '6.12'
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          python3 "$GITHUB_WORKSPACE/kmi_compat/tegra_mc_crc_compat.py" . "$GITHUB_WORKSPACE/kmi-compat-allow.txt"
+          if [ -s "$GITHUB_WORKSPACE/kmi-compat-allow.txt" ]; then
+            echo "kmi_compat=tegra_mc($(paste -sd, "$GITHUB_WORKSPACE/kmi-compat-allow.txt"))" >> "$BUILD_INFO"
+          fi
+
       - name: 修复 glibc 2.38 兼容性
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
@@ -1923,7 +1934,9 @@ jobs:
           [ -n "$SYMVERS" ] || { echo "::error title=KMI 核对失败::找不到 vmlinux.symvers"; exit 1; }
           echo "本次符号表: $SYMVERS"
 
-          python3 "$GITHUB_WORKSPACE/scripts/kmi_crc_check.py" "$SYMVERS" "$STG" | tee kmi-check.txt
+          # 已由 kmi_compat 在模块加载器中兼容的符号不算不一致
+          ALLOW=$(cat "$GITHUB_WORKSPACE/kmi-compat-allow.txt" 2>/dev/null || true)
+          python3 "$GITHUB_WORKSPACE/scripts/kmi_crc_check.py" "$SYMVERS" "$STG" --allow $ALLOW | tee kmi-check.txt
           echo "kmi_baseline=$FULL_SHA $(grep -m1 '^kmi_crc_mismatch=' kmi-check.txt)" >> "$BUILD_INFO"
 
       - name: 准备 Boot 镜像
