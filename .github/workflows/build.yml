@@ -657,6 +657,10 @@ jobs:
       - name: 添加 KernelSU
         if: inputs.ksu_mode != '禁用KSU'
         working-directory: ${{ env.KERNEL_ROOT }}
+        env:
+          # BakaSU 来源，默认用自己的 fork；想换回上游可在仓库变量里设 BAKASU_REPO=Baka-SU/BakaSU
+          BAKASU_REPO: ${{ vars.BAKASU_REPO || 'qirara/BakaSU' }}
+          BAKASU_REF: ${{ vars.BAKASU_REF }}
         run: |
           # 先把 setup.sh 完整下载到文件再执行：curl | bash 在下载中断或返回错误页时
           # 可能执行半截脚本；-f 让 HTTP 错误直接失败，sha256 留档便于事后核对来源
@@ -702,8 +706,26 @@ jobs:
               run_ksu_setup "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" "${SETUP_ARGS[@]}"
               ;;
             "BakaSU")
-              echo "添加 BakaSU..."
-              run_ksu_setup "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" "${SETUP_ARGS[@]}"
+              # 上游 setup.sh 里写死了 Baka-SU/BakaSU 的地址，所以先自己克隆 BAKASU_REPO，
+              # 再运行该仓库自带的 setup.sh（KernelSU 目录已存在时它只做 pull + checkout）
+              if ! [[ "$BAKASU_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+                echo "::error::BAKASU_REPO 格式应为 owner/repo: $BAKASU_REPO" >&2
+                exit 1
+              fi
+              BAKASU_REF="${BAKASU_REF:-${SETUP_ARGS[0]:-main}}"
+              echo "添加 BakaSU: $BAKASU_REPO@$BAKASU_REF..."
+              rm -rf KernelSU
+              git clone "https://github.com/$BAKASU_REPO.git" KernelSU
+              bash KernelSU/kernel/setup.sh "$BAKASU_REF"
+
+              # setup.sh 检出失败时会静默回退到默认分支，这里核对实际检出的提交
+              BAKASU_WANT=$(git -C KernelSU rev-parse --verify -q "origin/$BAKASU_REF^{commit}" \
+                || git -C KernelSU rev-parse --verify -q "$BAKASU_REF^{commit}" || true)
+              BAKASU_GOT=$(git -C KernelSU rev-parse HEAD)
+              if [ -z "$BAKASU_WANT" ] || [ "$BAKASU_WANT" != "$BAKASU_GOT" ]; then
+                echo "::error::BakaSU 未检出 $BAKASU_REF（当前 $BAKASU_GOT）" >&2
+                exit 1
+              fi
               ;;
             *)
               if [ -z "$LEGACY_SUKISU_CONFIG" ]; then
