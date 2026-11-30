@@ -137,7 +137,7 @@ on:
         type: string
         default: ""
       kmi_baseline_ref:
-        description: "原厂内核提交（uname -r 中 -g 后的 12 位哈希；填写后核对符号 CRC，不一致会在构建页面警告）"
+        description: "原厂内核提交（uname -r 中 -g 后的 12 位哈希；填写后按原厂对齐 KMI 并核对符号 CRC，不一致则构建失败）"
         required: false
         type: string
         default: ""

@@ -110,7 +110,8 @@ on:
         required: false
         type: string
         default: ""
-      # 原厂内核对应的 kernel/common 提交（uname -r 中 -g 后的哈希）；填写后构建结束时核对符号 CRC
+      # 原厂内核对应的 kernel/common 提交（uname -r 中 -g 后的哈希）；填写后按原厂源码恢复被上游改动的 KMI 定义，
+      # 构建结束时核对符号 CRC，有不同即构建失败
       kmi_baseline_ref:
         required: false
         type: string
@@ -555,16 +556,57 @@ jobs:
             "$ACTUAL_SUBLEVEL" \
             "$GITHUB_WORKSPACE/security_patch"
 
-      # 2026-06 起 tegra MC 结构体改动导致 3 个符号 CRC 变化，原厂 arm_smmu.ko 会拒绝加载、手机反复重启。
-      # 只对这 3 个符号接受原厂 CRC（脚本会自动判断源码是否需要）
-      - name: 让原厂 arm_smmu.ko 兼容新版 tegra MC 符号
-        if: inputs.kernel_version == '6.12'
+      # 原厂 vendor 模块按原厂内核的符号 CRC 编译。较新的月度分支里 Google 批准过几处 KMI 变更
+      # （gki/aarch64/abi.stg.allowed_breaks），没在符号清单登记、却实际用到这些符号的原厂模块会拒绝加载，
+      # 第一阶段 init 崩溃、手机反复重启。填写 kmi_baseline_ref 后，把这些定义恢复成原厂内核的源码，
+      # 编译出的 CRC 与原厂自然一致，模块加载器不做任何放宽。原理与依据见 kmi_compat/README.md。
+      - name: 按原厂内核对齐 KMI 定义
+        if: inputs.kmi_baseline_ref != '' && inputs.android_version != 'android12' && inputs.android_version != 'android13'
         working-directory: ${{ env.KERNEL_ROOT }}/common
+        env:
+          BASELINE_REF: ${{ inputs.kmi_baseline_ref }}
         run: |
-          python3 "$GITHUB_WORKSPACE/kmi_compat/tegra_mc_crc_compat.py" . "$GITHUB_WORKSPACE/kmi-compat-allow.txt"
-          if [ -s "$GITHUB_WORKSPACE/kmi-compat-allow.txt" ]; then
-            echo "kmi_compat=tegra_mc($(paste -sd, "$GITHUB_WORKSPACE/kmi-compat-allow.txt"))" >> "$BUILD_INFO"
+          set -euo pipefail
+          if ! [[ "$BASELINE_REF" =~ ^[0-9a-f]{12,40}$ ]]; then
+            echo "::error title=原厂内核提交无效::kmi_baseline_ref=$BASELINE_REF，应为 uname -r 中 -g 后面的 12 位哈希"
+            exit 1
           fi
+          GITILES=https://android.googlesource.com/kernel/common
+          FULL_SHA=$(curl -fsSL --retry 3 "$GITILES/+/$BASELINE_REF?format=JSON" | tail -n +2 \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])')
+          echo "原厂内核提交: $FULL_SHA"
+
+          # 只取需要的文件：ABI 定义、KMI 代号，以及可能需要恢复的源码
+          BASE_DIR="$RUNNER_TEMP/kmi-baseline"
+          rm -rf "$BASE_DIR"
+          git init -q "$BASE_DIR"
+          git -C "$BASE_DIR" remote add origin "$GITILES"
+          git -C "$BASE_DIR" config remote.origin.promisor true
+          git -C "$BASE_DIR" config remote.origin.partialclonefilter blob:none
+          git -C "$BASE_DIR" sparse-checkout set --no-cone \
+            /build.config.constants /gki/aarch64/abi.stg /android/abi_gki_aarch64.stg \
+            /include/soc/tegra/mc.h /drivers/memory/tegra/ /include/trace/hooks/dmv_debug.h
+          for i in 1 2 3; do
+            git -C "$BASE_DIR" fetch -q --depth 1 --filter=blob:none origin "$FULL_SHA" && break
+            [ "$i" -eq 3 ] && { echo "::error title=KMI 对齐失败::拉取原厂内核源码失败"; exit 1; }
+            sleep 15
+          done
+          git -C "$BASE_DIR" checkout -q FETCH_HEAD
+
+          # 原厂内核与目标分支必须是同一 KMI（同一 BRANCH、同一 KMI_GENERATION），否则对齐没有意义
+          kmi_of() { grep -hE '^(BRANCH|KMI_GENERATION)=' "$1" | sort | paste -sd' '; }
+          BASE_KMI=$(kmi_of "$BASE_DIR/build.config.constants")
+          TARGET_KMI=$(kmi_of build.config.constants)
+          echo "原厂 KMI: $BASE_KMI；目标分支 KMI: $TARGET_KMI"
+          if [ "$BASE_KMI" != "$TARGET_KMI" ]; then
+            echo "::error title=KMI 不同::原厂内核（$BASE_KMI）与目标分支（$TARGET_KMI）不是同一 KMI，原厂 vendor 模块无法在此分支上加载，请换用同一 KMI 代号的分支"
+            exit 1
+          fi
+
+          python3 "$GITHUB_WORKSPACE/kmi_compat/restore_stock_kmi.py" . "$BASE_DIR" --report "$RUNNER_TEMP/kmi-restored.txt"
+          echo "kmi_align=${FULL_SHA:0:12}($(tr -d '\n' < "$RUNNER_TEMP/kmi-restored.txt"))" >> "$BUILD_INFO"
+          echo "KMI_BASELINE_DIR=$BASE_DIR" >> "$GITHUB_ENV"
+          echo "KMI_BASELINE_SHA=$FULL_SHA" >> "$GITHUB_ENV"
 
       - name: 修复 glibc 2.38 兼容性
         working-directory: ${{ env.KERNEL_ROOT }}/common
@@ -1923,43 +1965,30 @@ jobs:
       #     mv oImage Image
 
       # 原厂 vendor 模块按原厂内核的符号 CRC 编译，CRC 不同的符号会让模块拒绝加载、第一阶段 init 崩溃重启。
-      # 填写原厂内核提交后，构建完成时拿本次导出的 CRC 与原厂 abi.stg 逐个核对。
+      # 填写原厂内核提交后，构建完成时拿本次导出的 CRC 与原厂 abi.stg 逐个核对；有任何不同即判构建失败，
+      # 不产出刷进去会卡开机的内核。
       - name: 核对原厂内核符号 CRC
         if: inputs.kmi_baseline_ref != '' && inputs.android_version != 'android12' && inputs.android_version != 'android13'
-        continue-on-error: true
-        env:
-          BASELINE_REF: ${{ inputs.kmi_baseline_ref }}
         run: |
           set -euo pipefail
-          if ! [[ "$BASELINE_REF" =~ ^[0-9a-f]{12,40}$ ]]; then
-            echo "::error title=原厂内核提交无效::kmi_baseline_ref=$BASELINE_REF，应为 uname -r 中 -g 后面的 12 位哈希"
-            exit 1
-          fi
-          GITILES=https://android.googlesource.com/kernel/common
-          FULL_SHA=$(curl -fsSL --retry 3 "$GITILES/+/$BASELINE_REF?format=JSON" | tail -n +2 \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])')
-          echo "原厂内核提交: $FULL_SHA"
-
-          BASE_DIR=$(mktemp -d)
-          git -C "$BASE_DIR" init -q
-          git -C "$BASE_DIR" remote add origin "$GITILES"
-          git -C "$BASE_DIR" config remote.origin.promisor true
-          git -C "$BASE_DIR" config remote.origin.partialclonefilter blob:none
-          git -C "$BASE_DIR" fetch -q --depth 1 --filter=blob:none origin "$FULL_SHA"
-          STG="$BASE_DIR/abi.stg"
+          STG=""
           for candidate in gki/aarch64/abi.stg android/abi_gki_aarch64.stg; do
-            if git -C "$BASE_DIR" show "$FULL_SHA:$candidate" > "$STG" 2>/dev/null; then break; fi
+            if [ -s "$KMI_BASELINE_DIR/$candidate" ]; then STG="$KMI_BASELINE_DIR/$candidate"; break; fi
           done
-          [ -s "$STG" ] || { echo "::error title=KMI 核对失败::原厂提交中找不到 abi.stg"; exit 1; }
+          [ -n "$STG" ] || { echo "::error title=KMI 核对失败::原厂提交 $KMI_BASELINE_SHA 中找不到 abi.stg"; exit 1; }
+          echo "原厂 ABI 定义: $KMI_BASELINE_SHA:${STG#$KMI_BASELINE_DIR/}"
 
-          SYMVERS=$(find "$KERNEL_ROOT/bazel-bin/common/kernel_aarch64" "$KERNEL_ROOT/out" -maxdepth 4 -name vmlinux.symvers 2>/dev/null | head -n1 || true)
+          OUT_DIRS=("$KERNEL_ROOT/bazel-bin/common/kernel_aarch64" "$KERNEL_ROOT/out")
+          SYMVERS=$(find "${OUT_DIRS[@]}" -maxdepth 4 -name vmlinux.symvers 2>/dev/null | head -n1 || true)
           [ -n "$SYMVERS" ] || { echo "::error title=KMI 核对失败::找不到 vmlinux.symvers"; exit 1; }
-          echo "本次符号表: $SYMVERS"
+          echo "本次 vmlinux 符号表: $SYMVERS"
+          # Module.symvers 还包含 GKI 模块（system_dlkm）的导出，有就一起核对
+          mapfile -t MODVERS < <(find "${OUT_DIRS[@]}" -maxdepth 4 -name Module.symvers 2>/dev/null | head -n4 || true)
+          echo "本次 Module.symvers: ${MODVERS[*]:-无}"
 
-          # 已由 kmi_compat 在模块加载器中兼容的符号不算不一致
-          ALLOW=$(cat "$GITHUB_WORKSPACE/kmi-compat-allow.txt" 2>/dev/null || true)
-          python3 "$GITHUB_WORKSPACE/scripts/kmi_crc_check.py" "$SYMVERS" "$STG" --allow $ALLOW | tee kmi-check.txt
-          echo "kmi_baseline=$FULL_SHA $(grep -m1 '^kmi_crc_mismatch=' kmi-check.txt)" >> "$BUILD_INFO"
+          python3 "$GITHUB_WORKSPACE/scripts/kmi_crc_check.py" "$SYMVERS" "$STG" --strict \
+            ${MODVERS:+--module-symvers "${MODVERS[@]}"} | tee kmi-check.txt
+          echo "kmi_baseline=$KMI_BASELINE_SHA $(grep -m1 '^kmi_crc_mismatch=' kmi-check.txt)" >> "$BUILD_INFO"
 
       - name: 准备 Boot 镜像
         run: |

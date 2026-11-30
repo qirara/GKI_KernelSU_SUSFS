@@ -3,7 +3,9 @@ name: KMI 符号 CRC 对比
 # 对比 GKI 源码中 ABI 定义（gki/aarch64/abi.stg，旧分支为 android/abi_gki_aarch64.stg）记录的导出符号 CRC。
 # 原厂 vendor 模块按原厂内核的 CRC 编译，目标分支只要有一个它用到的符号 CRC 变了，
 # 模块就会报 "disagrees about version of symbol" 并拒绝加载，第一阶段 init 随即崩溃重启。
-# 刷机前可以用它确认目标分支相对原厂内核改了哪些符号。
+# 刷机前可以用它确认目标分支相对原厂内核改了哪些符号、这些变更登记在哪些厂商的符号清单里、
+# 是否是 Google 批准过的 KMI 变更（gki/aarch64/abi.stg.allowed_breaks）。
+# 构建时填写 kmi_baseline_ref 会自动把已知的几处恢复成原厂源码（kmi_compat/restore_stock_kmi.py）。
 
 permissions:
   contents: read
@@ -29,12 +31,12 @@ on:
         description: "重点关注的符号（空格分隔，可留空）"
         required: false
         type: string
-        default: "devm_tegra_memory_controller_get tegra_mc_probe_device"
+        default: "devm_tegra_memory_controller_get tegra_mc_probe_device __traceiter_android_vh_handle_data_error"
       diff_paths:
         description: "额外打印这些路径在原厂与最后一个目标之间的源码差异（空格分隔，可留空）"
         required: false
         type: string
-        default: "include/soc/tegra/mc.h"
+        default: "include/soc/tegra/mc.h include/trace/hooks/dmv_debug.h"
 
 jobs:
   crc-diff:
@@ -43,8 +45,8 @@ jobs:
     env:
       BASE_REF: ${{ inputs.base_ref || '0d80ee00f747' }}
       TARGET_REFS: ${{ inputs.target_refs || 'android16-6.12-2026-03 android16-6.12-2026-06 android16-6.12-2026-09' }}
-      WATCH: ${{ inputs.watch_symbols || 'devm_tegra_memory_controller_get tegra_mc_probe_device' }}
-      DIFF_PATHS: ${{ inputs.diff_paths || 'include/soc/tegra/mc.h' }}
+      WATCH: ${{ inputs.watch_symbols || 'devm_tegra_memory_controller_get tegra_mc_probe_device __traceiter_android_vh_handle_data_error' }}
+      DIFF_PATHS: ${{ inputs.diff_paths || 'include/soc/tegra/mc.h include/trace/hooks/dmv_debug.h' }}
       # 打印这些 vendor hook 在原厂与最后一个目标之间的声明变化
       HOOKS: android_vh_handle_data_error android_vh_handle_metadata_error
     steps:
@@ -133,6 +135,9 @@ jobs:
                   print(f"  关注 {s}: 原厂 {base.get(s, '不存在')}，{label} {cur.get(s, '不存在')}")
               if changed:
                   print(f"::warning title={label} 有 {len(changed)} 个符号 CRC 与原厂不同::使用这些符号的原厂模块会拒绝加载")
+              # 最后一个目标的变化留给后面查符号清单归属与 allowed_breaks
+              with open("changed-last.txt", "w") as f:
+                  f.write("\n".join(changed) + ("\n" if changed else ""))
           PY
 
       - name: 打印源码差异
@@ -161,7 +166,7 @@ jobs:
             done
           done
 
-      - name: 分析最后一个目标的 CRC 计算方式与 tegra 依赖
+      - name: 分析最后一个目标的 CRC 计算方式、变化符号的归属与依赖
         run: |
           set -euo pipefail
           last_ref=${TARGET_REFS##* }
@@ -174,6 +179,13 @@ jobs:
           grep -nE 'config (GENDWARFKSYMS|GENKSYMS)' -A6 kernel/module/Kconfig || true
           echo "=== android_kabi.h 中的 CRC 相关宏"
           grep -nE '__GENKSYMS__|__kabi_|KABI_RULE|gendwarfksyms' include/linux/android_kabi.h | head -30 || true
+          echo "=== CRC 有变化的符号登记在哪些厂商符号清单（gki/aarch64/symbols/），以及 Google 批准的 KMI 变更记录"
+          while read -r sym; do
+            [ -n "$sym" ] || continue
+            owners=$(grep -lw -- "$sym" gki/aarch64/symbols/* 2>/dev/null | xargs -r -n1 basename | paste -sd, || true)
+            echo "--- $sym  清单: ${owners:-无}"
+            grep -n -A1 -- "$sym" gki/aarch64/abi.stg.allowed_breaks 2>/dev/null | head -6 || echo "  不在 allowed_breaks 中"
+          done < ../changed-last.txt
           echo "=== 引用 soc/tegra/mc.h 的文件"
           git grep -l 'soc/tegra/mc.h' || true
           echo "=== vendor hook 调用点"
