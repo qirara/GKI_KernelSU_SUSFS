@@ -1942,10 +1942,14 @@ jobs:
                 LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" || exit 1
                 strings "out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist/Image" | grep 'Linux version'
               else
-                # 提取 gki_defconfig 修改到 fragment，避免 bazel trim 检查失败
+                # 提取 gki_defconfig 修改到 fragment，避免 bazel trim 检查失败。
+                # 超时重试会重跑整段命令，那时 defconfig 已还原，再提取只会得到空文件，
+                # 编出不含 KernelSU / SUSFS 配置的内核，所以只在第一次提取。
                 FRAG="common/arch/arm64/configs/ksu.fragment"
-                diff "$DEFCONFIG.orig" "$DEFCONFIG" | grep '^>' | sed 's/^> //; s/^[[:space:]]*//' > "$FRAG" || true
-                cp "$DEFCONFIG.orig" "$DEFCONFIG"
+                if [ ! -f "$FRAG" ]; then
+                  diff "$DEFCONFIG.orig" "$DEFCONFIG" | grep '^>' | sed 's/^> //; s/^[[:space:]]*//' > "$FRAG" || true
+                  cp "$DEFCONFIG.orig" "$DEFCONFIG"
+                fi
                 echo "=== KSU Fragment 内容 ==="
                 cat "$FRAG"
                 echo "========================="
