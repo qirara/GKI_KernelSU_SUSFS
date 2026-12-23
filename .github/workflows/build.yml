@@ -116,6 +116,11 @@ on:
         required: false
         type: string
         default: ""
+      # BakaSU 源码的分支 / 标签 / 完整提交哈希；留空依次取仓库变量 BAKASU_REF、main
+      bakasu_ref:
+        required: false
+        type: string
+        default: ""
 
 jobs:
   build-kernel:
@@ -702,7 +707,7 @@ jobs:
         env:
           # BakaSU 来源，默认用自己的 fork；想换回上游可在仓库变量里设 BAKASU_REPO=Baka-SU/BakaSU
           BAKASU_REPO: ${{ vars.BAKASU_REPO || 'qirara/BakaSU' }}
-          BAKASU_REF: ${{ vars.BAKASU_REF }}
+          BAKASU_REF: ${{ inputs.bakasu_ref || vars.BAKASU_REF }}
         run: |
           # 先把 setup.sh 完整下载到文件再执行：curl | bash 在下载中断或返回错误页时
           # 可能执行半截脚本；-f 让 HTTP 错误直接失败，sha256 留档便于事后核对来源
@@ -755,6 +760,10 @@ jobs:
                 exit 1
               fi
               BAKASU_REF="${BAKASU_REF:-${SETUP_ARGS[0]:-main}}"
+              if ! [[ "$BAKASU_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]]; then
+                echo "::error::BakaSU 引用只能是分支、标签或提交哈希: $BAKASU_REF" >&2
+                exit 1
+              fi
               echo "添加 BakaSU: $BAKASU_REPO@$BAKASU_REF..."
               rm -rf KernelSU
               git clone "https://github.com/$BAKASU_REPO.git" KernelSU
@@ -768,6 +777,11 @@ jobs:
                 echo "::error::BakaSU 未检出 $BAKASU_REF（当前 $BAKASU_GOT）" >&2
                 exit 1
               fi
+              # 内核里显示的 BakaSU 版本名取自最近的标签。GitHub 的 Sync fork 不同步标签，
+              # 从上游补齐，否则合并 v1.0.0 后仍会显示旧的 v4.2.0-rc3。
+              git -C KernelSU fetch -q --tags https://github.com/Baka-SU/BakaSU.git \
+                || echo "::warning::未能获取上游 BakaSU 标签，内核里显示的版本名可能偏旧"
+              echo "BakaSU 版本: $(git -C KernelSU describe --tags HEAD 2>/dev/null || echo 未知)"
               ;;
             *)
               if [ -z "$LEGACY_SUKISU_CONFIG" ]; then
