@@ -141,6 +141,11 @@ on:
         required: false
         type: string
         default: ""
+      bakasu_ref:
+        description: "BakaSU 源码的分支 / 标签 / 完整提交哈希（仅 BakaSU 变体；留空=仓库变量 BAKASU_REF，再留空=main）"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   resolve-version:
@@ -247,6 +252,7 @@ jobs:
       boot_partition_size: ${{ inputs.boot_partition_size || '' }}
       boot_os_patch_level: ${{ inputs.boot_os_patch_level || '' }}
       kmi_baseline_ref: ${{ inputs.kmi_baseline_ref || '' }}
+      bakasu_ref: ${{ inputs.bakasu_ref || '' }}
 
   # 纯 GKI（禁用KSU）构建不需要管理器 APK 和 SUSFS 模块，跳过以节省时间
   get-ksu-manager:
